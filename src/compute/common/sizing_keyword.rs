@@ -1,10 +1,12 @@
 //! Shared resolution logic for sizing keywords (`min-content`, `max-content`, `fit-content`,
 //! `fit-content(...)`, and `stretch`) on the `width`/`height` style properties
-use crate::geometry::{AbsoluteAxis, Line, Rect, Size};
+use crate::geometry::{Rect, Size};
 use crate::style::AvailableSpace;
-use crate::tree::{LayoutPartialTree, LayoutPartialTreeExt, NodeId, SizingMode};
+use crate::tree::{
+    LayoutInput, LayoutPartialTree, LayoutPartialTreeExt, NodeId, RequestedAxis, RunMode, SizingMode, SizingPurpose,
+};
 use crate::util::sys::f32_max;
-use crate::{CompactLength, Dimension};
+use crate::{CompactLength, Dimension, WritingMode};
 
 /// How a sizing keyword resolves to a used size
 pub(crate) enum SizingKeywordResolution {
@@ -70,7 +72,7 @@ pub(crate) fn resolve_absolute_sizing_keywords(
     area_size: Size<f32>,
     inset: Rect<Option<f32>>,
     margin: Rect<Option<f32>>,
-    sizing_mode: SizingMode,
+    parent_writing_mode: WritingMode,
 ) {
     let stretch_size = Size {
         width: f32_max(
@@ -106,55 +108,61 @@ pub(crate) fn resolve_absolute_sizing_keywords(
         None
     };
 
+    let mut measure = |known_dimensions, available_space, axis| {
+        tree.compute_child_size(
+            node,
+            LayoutInput {
+                known_dimensions,
+                parent_size: area_size.map(Some),
+                parent_writing_mode,
+                available_space,
+                sizing_mode: SizingMode::ContentSize,
+                run_mode: RunMode::ComputeSize,
+                axis,
+                sizing_purpose: SizingPurpose::IntrinsicContribution,
+                ..LayoutInput::HIDDEN
+            },
+        )
+        .size
+    };
     match (keyword_width, keyword_height) {
         // If both axes need to be measured then resolve them with a single measure call
         (
             Some(SizingKeywordResolution::Measure(available_width)),
             Some(SizingKeywordResolution::Measure(available_height)),
         ) => {
-            let measured_size = tree.measure_child_size_both(
-                node,
-                Size::NONE,
-                area_size.map(Some),
-                Size { width: available_width, height: available_height },
-                sizing_mode,
-                Line::FALSE,
-            );
+            let measured_size =
+                measure(Size::NONE, Size { width: available_width, height: available_height }, RequestedAxis::Both);
             *known_dimensions = measured_size.map(Some);
         }
         (keyword_width, keyword_height) => {
             if let Some(resolution) = keyword_width {
                 known_dimensions.width = Some(match resolution {
                     SizingKeywordResolution::Exact(width) => width,
-                    SizingKeywordResolution::Measure(available_width) => tree.measure_child_size(
-                        node,
-                        *known_dimensions,
-                        area_size.map(Some),
-                        Size { width: available_width, height: AvailableSpace::Definite(stretch_size.height) },
-                        sizing_mode,
-                        AbsoluteAxis::Horizontal,
-                        Line::FALSE,
-                    ),
+                    SizingKeywordResolution::Measure(available_width) => {
+                        measure(
+                            *known_dimensions,
+                            Size { width: available_width, height: AvailableSpace::Definite(stretch_size.height) },
+                            RequestedAxis::Horizontal,
+                        )
+                        .width
+                    }
                 });
             }
             if let Some(resolution) = keyword_height {
                 known_dimensions.height = Some(match resolution {
                     SizingKeywordResolution::Exact(height) => height,
-                    SizingKeywordResolution::Measure(available_height) => tree.measure_child_size(
-                        node,
-                        *known_dimensions,
-                        area_size.map(Some),
-                        Size {
-                            width: known_dimensions
-                                .width
-                                .map(AvailableSpace::Definite)
-                                .unwrap_or(AvailableSpace::Definite(stretch_size.width)),
-                            height: available_height,
-                        },
-                        sizing_mode,
-                        AbsoluteAxis::Vertical,
-                        Line::FALSE,
-                    ),
+                    SizingKeywordResolution::Measure(available_height) => {
+                        measure(
+                            *known_dimensions,
+                            Size {
+                                width: AvailableSpace::Definite(known_dimensions.width.unwrap_or(stretch_size.width)),
+                                height: available_height,
+                            },
+                            RequestedAxis::Vertical,
+                        )
+                        .height
+                    }
                 });
             }
         }

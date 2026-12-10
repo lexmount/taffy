@@ -127,6 +127,29 @@ impl TryFrom<RequestedAxis> for AbsoluteAxis {
     }
 }
 
+/// The parent layout path that supplied this node's percentage basis.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
+pub enum PercentageResolutionContext {
+    /// An ordinary child layout, including atomic inline and float layout.
+    #[default]
+    Ordinary,
+    /// A table cell receiving its assigned size from the table algorithm.
+    TableCell,
+    /// A direct normal-flow block child laid out by a cell.
+    TableCellChild,
+}
+
+impl PercentageResolutionContext {
+    /// Select the boundary for one normal-flow block child.
+    pub(crate) const fn for_block_child(self) -> Self {
+        match self {
+            Self::TableCell => Self::TableCellChild,
+            _ => Self::Ordinary,
+        }
+    }
+}
+
 /// A struct containing the inputs constraints/hints for laying out a node, which are passed in by the parent
 #[derive(Debug, Copy, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize))]
@@ -137,6 +160,8 @@ pub struct LayoutInput {
     pub block_auto_behavior: AutoSizeBehavior,
     /// Writing mode of the containing block supplying percentage bases.
     pub parent_writing_mode: WritingMode,
+    /// Formatting context that supplied the percentage constraints.
+    pub percentage_resolution_context: PercentageResolutionContext,
     /// Whether we only need to know the Node's size, or whether we need to perform a full layout
     pub run_mode: RunMode,
     /// Whether a Node's style sizes should be taken into account or ignored
@@ -178,6 +203,14 @@ pub struct LayoutInput {
 }
 
 impl LayoutInput {
+    /// Use the parent's definiteness for any imposed size. Authored or
+    /// transferred definiteness applies only to axes the parent left open.
+    pub fn resolve_definiteness(self, synthesized: Size<bool>) -> Size<bool> {
+        self.known_dimensions
+            .zip_map(self.known_dimensions_are_definite, |size, definite| size.map(|_| definite))
+            .unwrap_or(synthesized)
+    }
+
     /// Project the physical tree-boundary inputs into `writing_mode`'s logical
     /// axes.
     #[inline(always)]
@@ -189,6 +222,7 @@ impl LayoutInput {
             block_auto_behavior: self.block_auto_behavior,
             writing_mode,
             parent_writing_mode: self.parent_writing_mode,
+            percentage_resolution_context: self.percentage_resolution_context,
             known_size: writing_mode.to_logical(self.known_dimensions),
             definite_size: writing_mode.to_logical(
                 self.known_dimensions
@@ -206,6 +240,7 @@ impl LayoutInput {
         sizing_purpose: SizingPurpose::Layout,
         block_auto_behavior: AutoSizeBehavior::FitContent,
         parent_writing_mode: WritingMode::HorizontalTb,
+        percentage_resolution_context: PercentageResolutionContext::Ordinary,
         // The important property for hidden layout
         run_mode: RunMode::PerformHiddenLayout,
         // The rest will be ignored
@@ -228,14 +263,16 @@ impl LayoutInput {
         LayoutInput {
             run_mode: self.run_mode,
             sizing_mode: self.sizing_mode,
+            sizing_purpose: self.sizing_purpose,
+            block_auto_behavior: self.block_auto_behavior,
+            parent_writing_mode: self.parent_writing_mode,
+            percentage_resolution_context: self.percentage_resolution_context,
             axis: self.axis.transpose(),
             known_dimensions: self.known_dimensions.transpose(),
             known_dimensions_are_definite: self.known_dimensions_are_definite.transpose(),
             parent_size: self.parent_size.transpose(),
             available_space: self.available_space.transpose(),
             vertical_margins_are_collapsible: Line::FALSE,
-
-            ..LayoutInput::HIDDEN
         }
     }
 }
@@ -387,8 +424,9 @@ pub struct OofCandidate {
     pub order: u32,
     /// The position style of the node (`Position::Absolute` or `Position::Fixed`)
     pub position: Position,
-    /// The static position of the box in each axis
-    pub static_position: Point<AxisStaticPosition>,
+    /// The static position, or `None` if the embedding resolves it at the
+    /// containing block before the candidate is sized.
+    pub static_position: Option<Point<AxisStaticPosition>>,
 }
 
 /// A list of [`OofCandidate`]s.
@@ -470,10 +508,12 @@ impl OofCandidates {
     #[inline]
     pub fn translate(&mut self, offset: Point<f32>) {
         for candidate in self.as_mut_slice() {
-            candidate.static_position.x.area.start += offset.x;
-            candidate.static_position.x.area.end += offset.x;
-            candidate.static_position.y.area.start += offset.y;
-            candidate.static_position.y.area.end += offset.y;
+            if let Some(position) = &mut candidate.static_position {
+                position.x.area.start += offset.x;
+                position.x.area.end += offset.x;
+                position.y.area.start += offset.y;
+                position.y.area.end += offset.y;
+            }
         }
     }
 }
@@ -879,6 +919,8 @@ pub(crate) struct ChildLayoutInput {
     pub parent_size: Size<Option<f32>>,
     /// Writing mode that establishes the containing block's logical axes.
     pub parent_writing_mode: WritingMode,
+    /// Whether a table cell supplied this child's block constraints.
+    pub percentage_resolution_context: PercentageResolutionContext,
     /// Physical available space offered by the parent formatting algorithm.
     pub available_space: Size<AvailableSpace>,
     /// Whether authored size constraints participate in child sizing.
@@ -887,6 +929,24 @@ pub(crate) struct ChildLayoutInput {
     pub block_auto_behavior: AutoSizeBehavior,
     /// Whether the child's physical vertical margins may collapse through the boundary.
     pub vertical_margins_are_collapsible: Line<bool>,
+}
+
+impl From<LayoutInput> for ChildLayoutInput {
+    fn from(inputs: LayoutInput) -> Self {
+        Self {
+            known_dimensions: inputs.known_dimensions,
+            definite_dimensions: inputs
+                .known_dimensions
+                .zip_map(inputs.known_dimensions_are_definite, |size, definite| size.filter(|_| definite)),
+            parent_size: inputs.parent_size,
+            parent_writing_mode: inputs.parent_writing_mode,
+            percentage_resolution_context: inputs.percentage_resolution_context,
+            available_space: inputs.available_space,
+            sizing_mode: inputs.sizing_mode,
+            block_auto_behavior: inputs.block_auto_behavior,
+            vertical_margins_are_collapsible: inputs.vertical_margins_are_collapsible,
+        }
+    }
 }
 
 impl ChildLayoutInput {
@@ -905,6 +965,7 @@ impl ChildLayoutInput {
             definite_dimensions: known_dimensions,
             parent_size,
             parent_writing_mode,
+            percentage_resolution_context: PercentageResolutionContext::Ordinary,
             available_space,
             sizing_mode,
             block_auto_behavior: AutoSizeBehavior::FitContent,
@@ -912,10 +973,10 @@ impl ChildLayoutInput {
         }
     }
 
-    /// Set the containing formatting context's block-axis auto behavior.
+    /// Keep a formatting context's percentage policy during intrinsic probes.
     #[inline(always)]
-    pub const fn with_block_auto_behavior(mut self, behavior: AutoSizeBehavior) -> Self {
-        self.block_auto_behavior = behavior;
+    pub const fn with_percentage_resolution_context(mut self, context: PercentageResolutionContext) -> Self {
+        self.percentage_resolution_context = context;
         self
     }
 
@@ -935,6 +996,7 @@ impl ChildLayoutInput {
             },
             parent_size: self.parent_size,
             parent_writing_mode: self.parent_writing_mode,
+            percentage_resolution_context: self.percentage_resolution_context,
             available_space: self.available_space,
             vertical_margins_are_collapsible: self.vertical_margins_are_collapsible,
         }
@@ -962,6 +1024,8 @@ pub struct ConstraintSpace {
     pub writing_mode: WritingMode,
     /// Writing mode of the containing block that produced this space.
     pub parent_writing_mode: WritingMode,
+    /// Formatting context that supplied the percentage constraints.
+    pub percentage_resolution_context: PercentageResolutionContext,
     /// Fixed dimensions supplied by the parent, in child logical axes.
     pub known_size: LogicalSize<Option<f32>>,
     /// Definite dimensions usable as descendant percentage bases.
@@ -996,6 +1060,7 @@ impl ConstraintSpace {
                 }),
             parent_size: self.writing_mode.to_physical(self.percentage_resolution_size),
             parent_writing_mode: self.parent_writing_mode,
+            percentage_resolution_context: self.percentage_resolution_context,
             available_space: self.writing_mode.to_physical(self.available_size),
             vertical_margins_are_collapsible: self.vertical_margins_are_collapsible,
         }
@@ -1035,7 +1100,7 @@ impl ConstraintSpace {
 impl LayoutOutput {
     /// Add block-constraint dependency metadata to a measured result.
     #[inline(always)]
-    pub(crate) fn with_block_constraint_dependency(mut self, depends: bool) -> Self {
+    pub fn with_block_constraint_dependency(mut self, depends: bool) -> Self {
         self.depends_on_block_constraints |= depends;
         self
     }
@@ -1103,6 +1168,7 @@ mod moli_regressions {
             known_dimensions: Size { width: Some(30.0), height: None },
             known_dimensions_are_definite: Size { width: true, height: true },
             parent_size: Size { width: Some(100.0), height: Some(200.0) },
+            percentage_resolution_context: crate::PercentageResolutionContext::Ordinary,
             parent_writing_mode: WritingMode::VerticalRl,
             available_space: Size { width: AvailableSpace::MinContent, height: AvailableSpace::MaxContent },
             vertical_margins_are_collapsible: Line { start: true, end: false },

@@ -5,7 +5,9 @@
 use crate::geometry::Size;
 use crate::style::AvailableSpace;
 use crate::tree::{CollapsibleMarginSet, LayoutInput, LayoutOutput, RunMode, SizingMode};
-use crate::{AutoSizeBehavior, IntrinsicSizeResult, RequestedAxis, SizingPurpose, WritingMode};
+use crate::{
+    AutoSizeBehavior, IntrinsicSizeResult, PercentageResolutionContext, RequestedAxis, SizingPurpose, WritingMode,
+};
 
 /// The number of cache entries for each node in the tree
 const CACHE_SIZE: usize = 9;
@@ -98,6 +100,8 @@ struct CacheKey {
     sizing_purpose: SizingPurpose,
     /// Parent formatting context policy for an automatic block size.
     block_auto_behavior: AutoSizeBehavior,
+    /// Path that supplied percentage constraints.
+    percentage_resolution_context: PercentageResolutionContext,
 }
 
 impl CacheKey {
@@ -150,6 +154,7 @@ impl From<&LayoutInput> for CacheKey {
             parent_writing_mode: input.parent_writing_mode,
             sizing_purpose: input.sizing_purpose,
             block_auto_behavior: input.block_auto_behavior,
+            percentage_resolution_context: input.percentage_resolution_context,
         }
     }
 }
@@ -281,6 +286,7 @@ impl Cache {
                         && entry.key.parent_writing_mode == key.parent_writing_mode
                         && entry.key.sizing_purpose == key.sizing_purpose
                         && entry.key.block_auto_behavior == key.block_auto_behavior
+                        && entry.key.percentage_resolution_context == key.percentage_resolution_context
                         && (if entry.content.depends_on_block_constraints {
                             entry.key.parent_size() == key.parent_size()
                         } else {
@@ -607,6 +613,7 @@ mod moli_regressions {
             known_dimensions: Size::NONE,
             known_dimensions_are_definite: Size { width: false, height: false },
             parent_size: Size::NONE,
+            percentage_resolution_context: crate::PercentageResolutionContext::Ordinary,
             parent_writing_mode: WritingMode::HorizontalTb,
             available_space: Size { width: AvailableSpace::Definite(100.0), height: AvailableSpace::MaxContent },
             vertical_margins_are_collapsible: Line::FALSE,
@@ -637,6 +644,22 @@ mod moli_regressions {
         cache.store_size(&input, expected);
 
         assert_eq!(cache.get_size(&input), Some(expected));
+    }
+
+    #[test]
+    fn percentage_resolution_context_distinguishes_identical_sizes() {
+        use crate::PercentageResolutionContext::TableCellChild;
+
+        for mode in [RunMode::ComputeSize, RunMode::PerformLayout] {
+            let mut cache = Cache::new();
+            let ordinary = LayoutInput { run_mode: mode, ..input(SizingPurpose::IntrinsicContribution) };
+            let cell_child = LayoutInput { percentage_resolution_context: TableCellChild, ..ordinary };
+            let size = Size { width: 80.0, height: 20.0 };
+
+            cache.store(&ordinary, LayoutOutput::from_outer_size(size));
+            assert!(cache.get(&cell_child).is_none());
+            assert_eq!(cache.get(&ordinary).unwrap().size, size);
+        }
     }
 
     #[test]

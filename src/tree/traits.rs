@@ -253,6 +253,22 @@ pub trait LayoutPartialTree: TraversePartialTree {
 /// This trait is required by [`compute_oof_layout`](crate::compute_oof_layout) and
 /// [`compute_root_layout`](crate::compute_root_layout).
 pub trait LayoutContainingBlock: LayoutPartialTree {
+    /// Resolve a candidate in the geometry owner's coordinate space immediately
+    /// before sizing it. An error names a still-pending candidate whose placement
+    /// is needed to interpret this one's static position.
+    fn resolve_oof_input(
+        &self,
+        _owner: NodeId,
+        candidate: crate::OofCandidate,
+        containing_block: crate::OofContainingBlock,
+        _pending: &[crate::OofCandidate],
+    ) -> Result<crate::OofLayoutInput, NodeId> {
+        Ok(crate::OofLayoutInput {
+            containing_block,
+            static_position: candidate.static_position.expect("native out-of-flow candidate has a static position"),
+        })
+    }
+
     /// Resolve containing-block claims supplied by the embedding's style and geometry policy.
     fn get_containing_block_claims(&self, node: NodeId) -> crate::ContainingBlockClaims {
         self.get_core_container_style(node).is_containing_block()
@@ -404,10 +420,6 @@ pub trait LayoutGridContainer: LayoutPartialTree {
 #[cfg(feature = "block_layout")]
 /// Extends [`LayoutPartialTree`] with getters for the styles required for CSS Block layout
 pub trait LayoutBlockContainer: LayoutPartialTree {
-    /// Percentage block-size basis resolved by the embedding.
-    fn get_block_percentage_resolution_height(&self, _node_id: NodeId, height: Option<f32>) -> Option<f32> {
-        height
-    }
     /// Inherited content-box height for percentage sizing in an indefinite block.
     /// This basis is independent of the height available for positioning and stretch.
     fn get_inherited_block_percentage_resolution_height(&self, _node_id: NodeId, _inputs: LayoutInput) -> Option<f32> {

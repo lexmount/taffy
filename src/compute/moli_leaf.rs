@@ -156,11 +156,15 @@ pub fn compute_leaf_layout_with_context<MeasureFunction>(
 where
     MeasureFunction: FnOnce(Size<Option<f32>>, Size<AvailableSpace>) -> Size<f32>,
 {
-    compute_leaf_layout_with_definiteness(inputs, style, context, resolve_calc_value, measure_function).0
+    compute_leaf_layout_with_definiteness(inputs, style, context, resolve_calc_value, |known, available, _| {
+        measure_function(known, available)
+    })
+    .0
 }
 
 /// Computes a leaf and reports which physical sizes are definite before content measurement.
 /// Preferred aspect-ratio transfer preserves the definiteness of its source axis.
+/// The measurement callback also receives the definite content-box constraints for descendants.
 pub fn compute_leaf_layout_with_definiteness<MeasureFunction>(
     inputs: LayoutInput,
     style: &impl CoreStyle,
@@ -169,7 +173,7 @@ pub fn compute_leaf_layout_with_definiteness<MeasureFunction>(
     measure_function: MeasureFunction,
 ) -> (LayoutOutput, Size<bool>)
 where
-    MeasureFunction: FnOnce(Size<Option<f32>>, Size<AvailableSpace>) -> Size<f32>,
+    MeasureFunction: FnOnce(Size<Option<f32>>, Size<AvailableSpace>, Size<Option<f32>>) -> Size<f32>,
 {
     let LeafLayoutContext { writing_mode, resolved_aspect_ratio, scrollbar_insets } = context;
     let percentage_basis = inputs.constraint_space(writing_mode).margin_padding_percentage_basis();
@@ -183,15 +187,13 @@ where
 
     // Resolve node's preferred/min/max sizes (width/heights) against the available space (percentages resolve to pixel values)
     // For ContentSize mode, we pretend that the node has no size styles as these should be ignored.
-    let known_definiteness =
-        known_dimensions.zip_map(inputs.known_dimensions_are_definite, |size, definite| size.map(|_| definite));
     let (node_size, node_min_size, node_max_size, aspect_ratio, applied_aspect_ratio, definite_size) = match sizing_mode
     {
         SizingMode::ContentSize => {
             let node_size = known_dimensions;
             let node_min_size = Size::NONE;
             let node_max_size = Size::NONE;
-            let definite_size = known_definiteness.unwrap_or(Size { width: false, height: false });
+            let definite_size = inputs.resolve_definiteness(Size { width: false, height: false });
             (node_size, node_min_size, node_max_size, None, false, definite_size)
         }
         SizingMode::InherentSize => {
@@ -223,7 +225,7 @@ where
             // other axis through the preferred ratio at the leaf boundary just
             // like an authored one-axis size.
             let size_before_ratio = known_dimensions.or(style_size);
-            let definite_before_ratio = known_definiteness.unwrap_or(style_size.map(|size| size.is_some()));
+            let definite_before_ratio = inputs.resolve_definiteness(style_size.map(|size| size.is_some()));
             let node_size = apply_preferred_aspect_ratio(
                 size_before_ratio,
                 raw_size.map(|dimension| dimension.is_auto()),
@@ -324,6 +326,7 @@ where
             RunMode::PerformHiddenLayout => unreachable!(),
         },
         available_space,
+        available_space.into_options().zip_map(definite_size, |size, definite| size.filter(|_| definite)),
     );
     let measured_outer_size = measured_size + content_box_inset.sum_axes();
     let used_size = resolve_used_size(

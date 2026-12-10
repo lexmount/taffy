@@ -17,7 +17,7 @@ use crate::util::MaybeMath;
 use crate::util::{MaybeResolve, ResolveOrZero};
 use crate::{
     AutoSizeBehavior, BlockContainerStyle, BlockItemStyle, BoxGenerationMode, BoxSizing, Contain, Dimension, Direction,
-    LayoutBlockContainer, RequestedAxis, TextAlign, WritingMode,
+    LayoutBlockContainer, RequestedAxis, TextAlign,
 };
 
 #[cfg(feature = "float_layout")]
@@ -482,6 +482,11 @@ pub fn compute_block_layout(
 
     let styled_based_known_dimensions =
         known_dimensions.or(min_max_definite_size).or(clamped_style_size).maybe_max(padding_border_size);
+    let resolved_inputs = LayoutInput {
+        known_dimensions: styled_based_known_dimensions,
+        known_dimensions_are_definite: inputs.resolve_definiteness(Size { width: true, height: true }),
+        ..inputs
+    };
 
     // Short-circuit layout if the container's size is fully determined by the container's size and the run mode
     // is ComputeSize (and thus the container's size is all that we're interested in)
@@ -501,21 +506,11 @@ pub fn compute_block_layout(
     // Unwrap the block formatting context if one was passed, or else create a new one
     debug_log!("BLOCK");
     let mut output = match block_ctx {
-        Some(inherited_bfc) if !establishes_new_bfc => compute_inner(
-            tree,
-            node_id,
-            LayoutInput { known_dimensions: styled_based_known_dimensions, ..inputs },
-            inherited_bfc,
-        ),
+        Some(inherited_bfc) if !establishes_new_bfc => compute_inner(tree, node_id, resolved_inputs, inherited_bfc),
         _ => {
             let mut root_bfc = BlockFormattingContext::new();
             let mut root_ctx = root_bfc.root_block_context();
-            compute_inner(
-                tree,
-                node_id,
-                LayoutInput { known_dimensions: styled_based_known_dimensions, ..inputs },
-                &mut root_ctx,
-            )
+            compute_inner(tree, node_id, resolved_inputs, &mut root_ctx)
         }
     };
 
@@ -607,9 +602,12 @@ fn compute_inner(
             .maybe_clamp(min_size, max_size);
         Size { width: known_dimensions.width.or(derived.width), height: known_dimensions.height.or(derived.height) }
     };
+    let definite_width = inputs.known_dimensions.width.is_some() && inputs.known_dimensions_are_definite.width;
     let percentage_basis_dimensions = Size {
         width: known_dimensions.width,
-        height: known_dimensions.height.filter(|_| inputs.known_dimensions_are_definite.height),
+        height: known_dimensions
+            .height
+            .filter(|_| inputs.resolve_definiteness(Size { width: false, height: definite_width }).height),
     };
     let container_content_box_size = percentage_basis_dimensions.maybe_sub(content_box_inset.sum_axes());
 
@@ -655,6 +653,7 @@ fn compute_inner(
 
     // 1. Generate items
     let mut items = generate_item_list(tree, node_id, container_content_box_size);
+    let percentage_context = inputs.percentage_resolution_context.for_block_child();
     for item in items.iter_mut().filter(|item| !item.position.is_out_of_flow()) {
         let style = tree.get_block_child_style(item.node_id);
         let intrinsic_bounds = style.min_size().width.is_intrinsic()
@@ -670,6 +669,7 @@ fn compute_inner(
             item.node_id,
             LayoutInput {
                 parent_size: container_content_box_size,
+                percentage_resolution_context: flow_child_percentage_context(item, percentage_context),
                 parent_writing_mode: tree.get_writing_mode(node_id),
                 available_space: Size {
                     width: container_content_box_size
@@ -691,31 +691,25 @@ fn compute_inner(
     // 2. Compute container width
     let container_outer_width = known_dimensions.width.unwrap_or_else(|| {
         let available_width = available_space.width.maybe_sub(content_box_inset.horizontal_axis_sum());
-        let intrinsic_width = determine_content_based_container_width(tree, &items, available_width)
-            + content_box_inset.horizontal_axis_sum();
+        let intrinsic_width =
+            determine_content_based_container_width(tree, &mut items, available_width, percentage_context)
+                + content_box_inset.horizontal_axis_sum();
         intrinsic_width.maybe_clamp(min_size.width, max_size.width).maybe_max(Some(padding_border_size.width))
     });
 
     // Short-circuit if computing size and both dimensions known
     if let (RunMode::ComputeSize, Some(container_outer_height)) = (run_mode, known_dimensions.height) {
-        return LayoutOutput::from_outer_size(Size { width: container_outer_width, height: container_outer_height });
+        return LayoutOutput::from_outer_size(Size { width: container_outer_width, height: container_outer_height })
+            .with_block_constraint_dependency(items.iter().any(|item| item.depends_on_block_constraints));
     }
 
     // We can also short-circuit if the width is known and only the width has been requested.
     if run_mode == RunMode::ComputeSize && inputs.axis == RequestedAxis::Horizontal {
-        return LayoutOutput::from_outer_size(Size { width: container_outer_width, height: 0.0 });
+        return LayoutOutput::from_outer_size(Size { width: container_outer_width, height: 0.0 })
+            .with_block_constraint_dependency(items.iter().any(|item| item.depends_on_block_constraints));
     }
 
-    // Under `SizingMode::ContentSize` the container's own `height`/`min-height` are ignored,
-    // so they cannot serve as the percentage basis for children either
-    // (https://drafts.csswg.org/css-flexbox/#min-size-auto: the content size suggestion
-    // must not be influenced by the item's specified height).
-    let container_percentage_resolution_height = percentage_basis_dimensions
-        .height
-        .or(if inputs.sizing_mode == SizingMode::InherentSize { size.height.maybe_max(min_size.height) } else { None });
-
-    let container_percentage_resolution_height =
-        tree.get_block_percentage_resolution_height(node_id, container_percentage_resolution_height);
+    let container_percentage_resolution_height = percentage_basis_dimensions.height;
 
     let inherited_percentage_height = if container_percentage_resolution_height.is_none() {
         tree.get_inherited_block_percentage_resolution_height(node_id, inputs)
@@ -751,6 +745,7 @@ fn compute_inner(
         container_outer_width,
         container_percentage_resolution_height,
         inherited_percentage_height,
+        percentage_context,
         content_box_inset,
         resolved_content_box_inset,
         resolved_border,
@@ -929,7 +924,8 @@ fn compute_inner(
         margins_can_collapse_through: can_be_collapsed_through,
         oof_candidates: OofCandidates::NONE,
         oof_positioning_area: None,
-        depends_on_block_constraints: items.iter().any(|item| item.depends_on_block_constraints),
+        depends_on_block_constraints: inherited_percentage_height.is_some()
+            || items.iter().any(|item| item.depends_on_block_constraints),
 
         ..LayoutOutput::HIDDEN
     };
@@ -975,10 +971,10 @@ fn compute_inner(
                 node: item.node_id,
                 order: item.order,
                 position: item.position,
-                static_position: Point {
+                static_position: Some(Point {
                     x: AxisStaticPosition::from_alignment(justify_self, inline_area, direction.is_rtl()),
                     y: AxisStaticPosition::from_alignment(align_self, block_area, false),
-                },
+                }),
             });
         } else if !item.oof_candidates.is_empty() {
             // Translate anchors from item-relative to container-relative coordinates
@@ -1202,19 +1198,32 @@ fn resolve_relative_offset(
     Point { x: x.unwrap_or(0.0), y: inset.top.or(inset.bottom.map(|x| -x)).unwrap_or(0.0) }
 }
 
+/// Floats start a different layout path from a cell's ordinary block children.
+fn flow_child_percentage_context(
+    _item: &BlockItem,
+    percentage_context: crate::PercentageResolutionContext,
+) -> crate::PercentageResolutionContext {
+    #[cfg(feature = "float_layout")]
+    if _item.float.float_direction().is_some() {
+        return crate::PercentageResolutionContext::Ordinary;
+    }
+    percentage_context
+}
+
 /// Compute the content-based width in the case that the width of the container is not known
 #[inline]
 fn determine_content_based_container_width(
     tree: &mut impl LayoutPartialTree,
-    items: &[BlockItem],
+    items: &mut [BlockItem],
     available_width: AvailableSpace,
+    percentage_context: crate::PercentageResolutionContext,
 ) -> f32 {
     let available_space = Size { width: available_width, height: AvailableSpace::MinContent };
 
     let mut max_child_width = 0.0;
     #[cfg(feature = "float_layout")]
     let mut float_contribution = FloatIntrinsicWidthCalculator::new(available_width);
-    for item in items.iter().filter(|item| !item.position.is_out_of_flow()) {
+    for item in items.iter_mut().filter(|item| !item.position.is_out_of_flow()) {
         let known_dimensions = item.size.maybe_clamp(item.min_size, item.max_size);
 
         let item_x_margin_sum = item
@@ -1228,16 +1237,21 @@ fn determine_content_based_container_width(
                     Some(SizingKeywordResolution::Exact(width)) => AvailableSpace::Definite(width),
                     None => available_space.width.maybe_sub(item_x_margin_sum),
                 };
-            tree.measure_child_size(
+            let measured = tree.compute_child_size(
                 item.node_id,
-                known_dimensions,
-                Size::NONE,
-                Size { width: item_available_width, height: available_space.height },
-                SizingMode::InherentSize,
-                crate::AbsoluteAxis::Horizontal,
-                // Must match the value passed when laying the item out (see `Cache`)
-                if item.is_in_same_bfc { Line::TRUE } else { Line::FALSE },
-            )
+                ChildLayoutInput::new(
+                    known_dimensions,
+                    Size::NONE,
+                    tree.get_parent_writing_mode(item.node_id),
+                    Size { width: item_available_width, height: available_space.height },
+                    SizingMode::InherentSize,
+                    if item.is_in_same_bfc { Line::TRUE } else { Line::FALSE },
+                )
+                .with_percentage_resolution_context(flow_child_percentage_context(item, percentage_context))
+                .into_measurement(RequestedAxis::Horizontal),
+            );
+            item.depends_on_block_constraints |= measured.depends_on_block_constraints;
+            measured.size.width
         });
 
         let width = width.maybe_clamp(item.min_size.width, item.max_size.width);
@@ -1264,12 +1278,8 @@ fn determine_content_based_container_width(
 fn resolve_block_item_known_dimensions(
     tree: &mut impl LayoutBlockContainer,
     item: &mut BlockItem,
-    known_dimensions: Size<Option<f32>>,
-    parent_size: Size<Option<f32>>,
-    parent_writing_mode: WritingMode,
-    available_space: Size<AvailableSpace>,
-    vertical_margins_are_collapsible: Line<bool>,
-) -> Size<Option<f32>> {
+    mut inputs: LayoutInput,
+) -> LayoutInput {
     let child_writing_mode = tree.get_writing_mode(item.node_id);
     let aspect_ratio = tree.get_resolved_aspect_ratio(item.node_id);
     let (properties, is_scroll_container) = {
@@ -1292,32 +1302,31 @@ fn resolve_block_item_known_dimensions(
         is_scroll_container,
     );
     if !resolver.requires_intrinsic_measurement() {
-        return known_dimensions;
+        return inputs;
     }
 
-    let mut measurement_dimensions = child_writing_mode.to_logical(known_dimensions);
+    let mut measurement_dimensions = child_writing_mode.to_logical(inputs.known_dimensions);
+    let mut definite_dimensions = child_writing_mode.to_logical(inputs.known_dimensions_are_definite);
     // The horizontal keyword pass already resolves authored intrinsic widths.
     // Preserve that used width when it is the child's logical block size;
     // content probes still measure raw limits without replacing the result.
     let has_resolved_intrinsic_width = child_writing_mode.block_axis() == crate::AbsoluteAxis::Horizontal
         && item.size_style.width.is_intrinsic()
-        && known_dimensions.width.is_some();
+        && inputs.known_dimensions.width.is_some();
     if properties.preferred_is_content_based(auto_size_is_content_based) && !has_resolved_intrinsic_width {
         measurement_dimensions.block_size = None;
+        // A ratio keeps the definiteness of its source axis. A directly
+        // measured min/max-content size does not establish a percentage basis.
+        definite_dimensions.block_size = auto_size_is_content_based
+            && definite_dimensions.inline_size
+            && measurement_dimensions.inline_size.is_some()
+            && child_writing_mode.to_logical(item.size_style).block_size.is_auto();
     }
     let measurement_dimensions = child_writing_mode.to_physical(measurement_dimensions);
     let intrinsic = measure_content_based_block_size(
         tree,
         item.node_id,
-        ChildLayoutInput::new(
-            measurement_dimensions,
-            parent_size,
-            parent_writing_mode,
-            available_space,
-            SizingMode::ContentSize,
-            vertical_margins_are_collapsible,
-        )
-        .with_block_auto_behavior(AutoSizeBehavior::FitContent),
+        ChildLayoutInput { known_dimensions: measurement_dimensions, ..inputs.into() },
         resolver,
     );
     item.depends_on_block_constraints |= intrinsic.depends_on_block_constraints;
@@ -1331,7 +1340,9 @@ fn resolve_block_item_known_dimensions(
         .or(resolved.preferred)
         .maybe_clamp(resolved.min, resolved.max)
         .maybe_max(Some(minimum_border_box_size));
-    child_writing_mode.to_physical(used_size)
+    inputs.known_dimensions = child_writing_mode.to_physical(used_size);
+    inputs.known_dimensions_are_definite = child_writing_mode.to_physical(definite_dimensions);
+    inputs
 }
 
 /// Compute each child's final size and position
@@ -1344,6 +1355,7 @@ fn perform_final_layout_on_in_flow_children(
     container_outer_width: f32,
     container_percentage_resolution_height: Option<f32>,
     inherited_percentage_height: Option<f32>,
+    percentage_context: crate::PercentageResolutionContext,
     content_box_inset: Rect<f32>,
     resolved_content_box_inset: Rect<f32>,
     resolved_border: Rect<f32>,
@@ -1459,6 +1471,7 @@ fn perform_final_layout_on_in_flow_children(
                     Line::FALSE,
                 );
                 item.oof_candidates = item_layout.oof_candidates.take();
+                item.depends_on_block_constraints |= item_layout.depends_on_block_constraints;
                 let margin_box = item_layout.size + item_non_auto_margin.sum_axes();
 
                 // Floats that occur between collapsing margins are positioned as if they had an otherwise
@@ -1663,6 +1676,7 @@ fn perform_final_layout_on_in_flow_children(
                     item.node_id,
                     LayoutInput {
                         parent_size,
+                        percentage_resolution_context: percentage_context,
                         parent_writing_mode: tree.get_parent_writing_mode(item.node_id),
                         available_space: Size {
                             // The intrinsic resolver removes the child's own
@@ -1716,16 +1730,23 @@ fn perform_final_layout_on_in_flow_children(
                 )
                 .map(|resolution| match resolution {
                     SizingKeywordResolution::Exact(width) => width,
-                    SizingKeywordResolution::Measure(item_available_width) => tree.measure_child_size(
-                        item.node_id,
-                        Size::NONE,
-                        parent_size,
-                        Size { width: item_available_width, height: AvailableSpace::MaxContent },
-                        SizingMode::InherentSize,
-                        crate::AbsoluteAxis::Horizontal,
-                        // Must match the value passed when laying the item out (see `Cache`)
-                        if item.is_in_same_bfc { Line::TRUE } else { Line::FALSE },
-                    ),
+                    SizingKeywordResolution::Measure(item_available_width) => {
+                        tree.compute_child_size(
+                            item.node_id,
+                            ChildLayoutInput::new(
+                                Size::NONE,
+                                parent_size,
+                                tree.get_parent_writing_mode(item.node_id),
+                                Size { width: item_available_width, height: AvailableSpace::MaxContent },
+                                SizingMode::InherentSize,
+                                if item.is_in_same_bfc { Line::TRUE } else { Line::FALSE },
+                            )
+                            .with_percentage_resolution_context(percentage_context)
+                            .into_measurement(RequestedAxis::Horizontal),
+                        )
+                        .size
+                        .width
+                    }
                 });
 
                 let keyword_height = resolve_stretch_height(
@@ -1748,24 +1769,18 @@ fn perform_final_layout_on_in_flow_children(
                     .maybe_clamp(item.min_size, item.max_size)
             };
 
-            //
-
-            let known_dimensions = resolve_block_item_known_dimensions(
-                tree,
-                item,
-                known_dimensions,
-                parent_size,
-                tree.get_parent_writing_mode(item.node_id),
-                available_space.map_width(|_| AvailableSpace::Definite(stretch_width)),
-                if item.is_in_same_bfc { Line::TRUE } else { Line::FALSE },
-            );
-
             let inputs = LayoutInput {
                 run_mode,
                 sizing_mode: SizingMode::InherentSize,
                 axis: RequestedAxis::Both,
                 known_dimensions,
-                known_dimensions_are_definite: Size { width: true, height: true },
+                known_dimensions_are_definite: Size {
+                    width: !item.size_style.width.is_intrinsic()
+                        && !(item.size_style.width.is_auto() && non_stretch_justify_self.is_some()),
+                    height: !item.size_style.height.is_intrinsic()
+                        && (!resolved.aspect_ratio_applied.height || !item.size_style.width.is_intrinsic()),
+                },
+                percentage_resolution_context: percentage_context,
                 parent_size,
                 parent_writing_mode: tree.get_parent_writing_mode(item.node_id),
                 available_space: available_space.map_width(|_| AvailableSpace::Definite(stretch_width)),
@@ -1773,6 +1788,7 @@ fn perform_final_layout_on_in_flow_children(
 
                 ..LayoutInput::HIDDEN
             };
+            let inputs = resolve_block_item_known_dimensions(tree, item, inputs);
 
             #[cfg(feature = "float_layout")]
             let clear_threshold = block_ctx.cleared_threshold(item.clear);
@@ -1789,7 +1805,7 @@ fn perform_final_layout_on_in_flow_children(
             let mut item_layout = if item.is_in_same_bfc {
                 // Replaced elements may not have a known width (they are sized by their
                 // measure function rather than stretch-sized)
-                let width = known_dimensions.width.unwrap_or(stretch_width).max(item.padding_border_sum.width);
+                let width = inputs.known_dimensions.width.unwrap_or(stretch_width).max(item.padding_border_sum.width);
 
                 // TODO: account for auto margins
                 let inset_left = item_non_auto_margin.left + content_box_inset.left;
@@ -1818,6 +1834,7 @@ fn perform_final_layout_on_in_flow_children(
                 tree.compute_child_layout(item.node_id, inputs)
             };
             item.oof_candidates = item_layout.oof_candidates.take();
+            item.depends_on_block_constraints |= item_layout.depends_on_block_constraints;
             let final_size = item_layout.size;
 
             let top_margin_set = item_layout.top_margin.collapse_with_margin(item_margin.top.unwrap_or(0.0));

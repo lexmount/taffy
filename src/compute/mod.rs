@@ -38,7 +38,10 @@ pub(crate) mod flexbox;
 pub(crate) mod grid;
 
 pub use leaf::compute_leaf_layout;
-pub use oof::{compute_oof_layout, compute_oof_layout_for_area, resolve_static_offset, OofLayoutResult};
+pub use oof::{
+    compute_oof_layout, compute_oof_layout_for_area, resolve_static_offset, OofContainingBlock, OofLayoutInput,
+    OofLayoutResult,
+};
 
 #[cfg(feature = "block_layout")]
 pub use self::block::{compute_block_align_content_offset, compute_block_layout, BlockContext, BlockFormattingContext};
@@ -104,7 +107,7 @@ pub fn compute_root_layout(
             node: root,
             order: 0,
             position,
-            static_position: Point {
+            static_position: Some(Point {
                 x: AxisStaticPosition {
                     area: Line { start, end },
                     align: AxisStaticAlign::from_keyword(if direction.is_rtl() {
@@ -114,19 +117,21 @@ pub fn compute_root_layout(
                     }),
                 },
                 y: AxisStaticPosition::from_edge(0.0, AxisStaticEdge::Start),
-            },
+            }),
         };
         let oof::OofBoxLayout { layout, surfaced, .. } = oof::layout_oof_box(
             tree,
             candidate,
-            area_size,
-            Point::ZERO,
-            direction,
-            tree.get_writing_mode(root),
-            // The initial containing block is not a scroll container
-            Point { x: Overflow::Visible, y: Overflow::Visible },
-            #[cfg(feature = "grid")]
-            None,
+            OofLayoutInput {
+                static_position: candidate.static_position.unwrap(),
+                containing_block: OofContainingBlock {
+                    area: crate::OofPositioningArea { size: area_size, offset: Point::ZERO },
+                    direction,
+                    writing_mode: tree.get_writing_mode(root),
+                    overflow: Point { x: Overflow::Visible, y: Overflow::Visible },
+                    grid_owner: None,
+                },
+            },
             |tree, inputs| root_is_cached = tree.cache_get(root, inputs).is_some(),
         );
         (layout, surfaced)
@@ -651,8 +656,9 @@ fn node_block_constraint_dependency(
             .any(|value| value.may_have_percentage_dependence() || value.is_stretch())
     };
     let requested_block_size = inputs.axis.contains(writing_mode.block_axis());
-    style_depends_on_parent_block_size
-        && (requested_block_size || has_aspect_ratio || reported_dependency || tree.child_count(node) > 0)
+    reported_dependency
+        || style_depends_on_parent_block_size
+            && (requested_block_size || has_aspect_ratio || reported_dependency || tree.child_count(node) > 0)
 }
 
 #[cfg(test)]

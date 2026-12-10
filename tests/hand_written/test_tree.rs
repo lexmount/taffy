@@ -124,8 +124,11 @@ impl LayoutPartialTree for TestTree {
         self.nodes[usize::from(node_id)].layout = *layout;
     }
 
-    fn compute_child_layout(&mut self, node_id: NodeId, inputs: LayoutInput) -> LayoutOutput {
+    fn compute_child_layout(&mut self, node_id: NodeId, mut inputs: LayoutInput) -> LayoutOutput {
         let index = usize::from(node_id);
+        if self.nodes[index].indefinite_block_percentage_basis {
+            inputs.known_dimensions_are_definite.height = false;
+        }
         let context = LeafLayoutContext::new(
             self.get_writing_mode(node_id),
             self.get_resolved_aspect_ratio(node_id),
@@ -180,14 +183,6 @@ impl LayoutBlockContainer for TestTree {
 
     fn get_block_child_style(&self, child_node_id: NodeId) -> Self::BlockItemStyle<'_> {
         self.get_core_container_style(child_node_id)
-    }
-
-    fn get_block_percentage_resolution_height(&self, node_id: NodeId, height: Option<f32>) -> Option<f32> {
-        if self.nodes[usize::from(node_id)].indefinite_block_percentage_basis {
-            None
-        } else {
-            height
-        }
     }
 
     #[cfg(feature = "float_layout")]

@@ -850,7 +850,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 node: child,
                 order,
                 position,
-                static_position: Point {
+                static_position: Some(Point {
                     x: AxisStaticPosition::from_alignment(
                         justify_self,
                         Line { start: area.left, end: area.right },
@@ -861,7 +861,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                         Line { start: area.top, end: area.bottom },
                         false,
                     ),
-                },
+                }),
             });
 
             order += 1;

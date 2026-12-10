@@ -11,6 +11,7 @@ fn output(tree: &mut TestTree) -> LayoutOutput {
             known_dimensions: Size::NONE,
             known_dimensions_are_definite: Size { width: false, height: false },
             parent_size: Size::NONE,
+            percentage_resolution_context: taffy::PercentageResolutionContext::Ordinary,
             parent_writing_mode: WritingMode::HorizontalTb,
             available_space: Size::MAX_CONTENT,
             sizing_mode: SizingMode::InherentSize,

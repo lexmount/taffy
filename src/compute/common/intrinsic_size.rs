@@ -23,16 +23,16 @@ fn measure_intrinsic_width(
     inputs: LayoutInput,
     constraint: AvailableSpace,
 ) -> IntrinsicSizeResult {
+    let child_inputs = ChildLayoutInput::from(inputs);
     tree.measure_child_size_with_metadata(
         node_id,
-        ChildLayoutInput::new(
-            Size { width: None, height: inputs.known_dimensions.height },
-            inputs.parent_size,
-            inputs.parent_writing_mode,
-            Size { width: constraint, height: inputs.available_space.height },
-            SizingMode::ContentSize,
-            inputs.vertical_margins_are_collapsible,
-        ),
+        ChildLayoutInput {
+            known_dimensions: inputs.known_dimensions.map_width(|_| None),
+            definite_dimensions: child_inputs.definite_dimensions.map_width(|_| None),
+            available_space: inputs.available_space.map_width(|_| constraint),
+            sizing_mode: SizingMode::ContentSize,
+            ..child_inputs
+        },
         RequestedAxis::Horizontal,
     )
 }

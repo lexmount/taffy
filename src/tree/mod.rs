@@ -38,4 +38,4 @@ pub use taffy_tree::{TaffyError, TaffyResult, TaffyTree};
 pub use layout::DetailedLayoutInfo;
 
 pub(crate) use layout::ChildLayoutInput;
-pub use layout::{AutoSizeBehavior, ConstraintSpace, IntrinsicSizeResult, SizingPurpose};
+pub use layout::{AutoSizeBehavior, ConstraintSpace, IntrinsicSizeResult, PercentageResolutionContext, SizingPurpose};

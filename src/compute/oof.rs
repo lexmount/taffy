@@ -383,15 +383,38 @@ pub struct OofLayoutResult {
     pub scrollable_overflow_rect: Rect<f32>,
 }
 
+/// The actual CSS containing block, expressed in the geometry owner's coordinates.
+#[derive(Debug, Copy, Clone)]
+pub struct OofContainingBlock {
+    /// Inset and percentage resolution area.
+    pub area: OofPositioningArea,
+    /// Direction of the containing block.
+    pub direction: Direction,
+    /// Writing mode of the containing block.
+    pub writing_mode: crate::WritingMode,
+    /// Scroll-container behavior of the containing block.
+    pub overflow: Point<Overflow>,
+    /// The grid whose tracks constrain this candidate, if applicable.
+    pub grid_owner: Option<NodeId>,
+}
+
+/// Complete input for a single out-of-flow solve.
+#[derive(Debug, Copy, Clone)]
+pub struct OofLayoutInput {
+    /// The containing block and its percentage, overflow and grid constraints.
+    pub containing_block: OofContainingBlock,
+    /// The formatting parent's alignment area in the geometry owner's coordinates.
+    pub static_position: Point<AxisStaticPosition>,
+}
+
 /// Lay out out-of-flow candidates against an explicit positioning area.
 ///
 /// Unlike [`compute_oof_layout`], this function does not update the geometry owner's hoisted
 /// children or merge overflow into a [`LayoutOutput`]. This is useful when the CSS containing
 /// block does not have its own layout node and another node owns the resulting geometry.
 ///
-/// `geometry_owner` supplies the layout tree operations, detailed layout information, and
-/// scroll-container state used by the positioning pass. `direction` and `claims` describe the
-/// actual CSS containing block.
+/// The geometry owner supplies the default containing block and owns the accepted geometry.
+/// An embedding may describe a different CSS containing block in `resolve_oof_input`.
 pub fn compute_oof_layout_for_area(
     tree: &mut impl LayoutContainingBlock,
     geometry_owner: NodeId,
@@ -451,14 +474,18 @@ pub(crate) struct OofBoxLayout {
 pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
     tree: &mut Tree,
     candidate: OofCandidate,
-    area_size: Size<f32>,
-    area_offset: Point<f32>,
-    direction: Direction,
-    parent_writing_mode: crate::WritingMode,
-    container_overflow: Point<Overflow>,
-    #[cfg(feature = "grid")] grid_owner: Option<NodeId>,
+    input: OofLayoutInput,
     before_layout: impl FnOnce(&mut Tree, &LayoutInput),
 ) -> OofBoxLayout {
+    let OofContainingBlock {
+        area: OofPositioningArea { size: area_size, offset: area_offset },
+        direction,
+        writing_mode: parent_writing_mode,
+        overflow: container_overflow,
+        #[cfg(feature = "grid")]
+        grid_owner,
+        ..
+    } = input.containing_block;
     let child_style = tree.get_oof_item_style(candidate.node);
 
     // If the current node is a grid container then the box is positioned relative to the
@@ -569,12 +596,12 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
     // the inset-resolution area
     let static_position = Point {
         x: AxisStaticPosition {
-            area: candidate.static_position.x.area.map(|v| v - area_offset.x),
-            align: candidate.static_position.x.align,
+            area: input.static_position.x.area.map(|v| v - area_offset.x),
+            align: input.static_position.x.align,
         },
         y: AxisStaticPosition {
-            area: candidate.static_position.y.area.map(|v| v - area_offset.y),
-            align: candidate.static_position.y.align,
+            area: input.static_position.y.area.map(|v| v - area_offset.y),
+            align: input.static_position.y.align,
         },
     };
 
@@ -626,7 +653,7 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
             area_size,
             Rect { left, right, top, bottom },
             margin,
-            SizingMode::ContentSize,
+            parent_writing_mode,
         );
         known_dimensions = known_dimensions
             .maybe_apply_aspect_ratio_with_box_sizing(aspect_ratio, BoxSizing::BorderBox, padding_border_sum)
@@ -708,38 +735,42 @@ pub(crate) fn layout_oof_box<Tree: LayoutContainingBlock>(
         .maybe_apply_aspect_ratio_with_box_sizing(stretch_aspect_ratio, BoxSizing::BorderBox, padding_border_sum)
         .maybe_clamp(min_size, max_size);
 
-    let final_size = match (known_dimensions.width, known_dimensions.height) {
-        (Some(width), Some(height)) => Size { width, height },
-        _ => {
-            let measured_size = tree.measure_child_size_both(
-                candidate.node,
-                known_dimensions,
-                area_size.map(Some),
-                available_space,
-                SizingMode::ContentSize,
-                Line::FALSE,
-            );
-            known_dimensions.unwrap_or(measured_size)
-        }
-    }
-    .maybe_clamp(min_size, max_size);
-
-    let layout_input = LayoutInput {
-        known_dimensions: final_size.map(Some),
+    let sizing_inputs = LayoutInput {
+        known_dimensions,
         known_dimensions_are_definite: Size {
             width: true,
-            height: style_size.height.is_some() || stretch_height || size_style.height.is_stretch(),
+            height: style_size.height.is_some()
+                || stretch_height
+                || size_style.height.is_stretch()
+                || (known_dimensions.height.is_some()
+                    && stretch_aspect_ratio.is_some()
+                    && size_style.height.is_auto()
+                    && (style_size.width.is_some() || stretch_width || size_style.width.is_stretch())),
         },
         parent_size: area_size.map(Some),
         parent_writing_mode,
         available_space,
         sizing_mode: SizingMode::ContentSize,
-        axis: RequestedAxis::Both,
-        run_mode: RunMode::PerformLayout,
-        vertical_margins_are_collapsible: Line::FALSE,
-
         ..LayoutInput::HIDDEN
     };
+    let final_size = match (known_dimensions.width, known_dimensions.height) {
+        (Some(width), Some(height)) => Size { width, height },
+        _ => known_dimensions.unwrap_or(
+            tree.compute_child_size(
+                candidate.node,
+                LayoutInput {
+                    run_mode: RunMode::ComputeSize,
+                    sizing_purpose: crate::SizingPurpose::IntrinsicContribution,
+                    ..sizing_inputs
+                },
+            )
+            .size,
+        ),
+    }
+    .maybe_clamp(min_size, max_size);
+
+    let layout_input =
+        LayoutInput { known_dimensions: final_size.map(Some), run_mode: RunMode::PerformLayout, ..sizing_inputs };
     before_layout(tree, &layout_input);
     let mut layout_output = tree.compute_child_layout(candidate.node, layout_input);
 
@@ -843,12 +874,33 @@ pub(crate) fn perform_oof_layout(
         }
     }
 
-    #[cfg(not(feature = "grid"))]
-    let _ = node_id;
+    let containing_block = OofContainingBlock {
+        area: OofPositioningArea { size: area_size, offset: area_offset },
+        direction,
+        writing_mode: tree.get_writing_mode(node_id),
+        overflow: container_overflow,
+        grid_owner: Some(node_id),
+    };
 
     let mut index = 0;
     while index < worklist.len() {
-        let candidate = worklist[index];
+        let mut dependencies = 0;
+        let (candidate, input) = loop {
+            let candidate = worklist[index];
+            let pending = &worklist[index + 1..];
+            match tree.resolve_oof_input(node_id, candidate, containing_block, pending) {
+                Ok(input) => break (candidate, input),
+                Err(dependency) => {
+                    let later = pending
+                        .iter()
+                        .position(|entry| entry.node == dependency)
+                        .expect("static-position dependency must be pending");
+                    worklist[index..=index + later + 1].rotate_right(1);
+                    dependencies += 1;
+                    assert!(dependencies < worklist.len() - index, "cyclic out-of-flow static-position dependency");
+                }
+            }
+        };
         index += 1;
         hoisted.push(candidate.node);
 
@@ -859,18 +911,7 @@ pub(crate) fn perform_oof_layout(
             overflow,
             #[cfg(feature = "content_size")]
             contain,
-        } = layout_oof_box(
-            tree,
-            candidate,
-            area_size,
-            area_offset,
-            direction,
-            tree.get_writing_mode(node_id),
-            container_overflow,
-            #[cfg(feature = "grid")]
-            Some(node_id),
-            |_, _| {},
-        );
+        } = layout_oof_box(tree, candidate, input, |_, _| {});
         let location = layout.location;
         let final_size = layout.size;
 

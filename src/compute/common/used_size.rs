@@ -79,6 +79,11 @@ pub(crate) fn resolve_used_width_inputs_with_auto_width(
 
     let (resolved, padding_border) = resolve_authored_size_constraints(tree, node_id, inputs);
     let resolved = resolved.with_intrinsic_width(intrinsic);
+    let definite_width = if intrinsic.preferred.is_some() {
+        preferred.is_stretch()
+    } else {
+        resolved.size.width.is_some() || auto_width.is_some()
+    };
 
     // An auto preferred size still needs its intrinsic min/max constraints.
     // Measure the unconstrained auto size first; treating an intrinsic minimum
@@ -87,15 +92,7 @@ pub(crate) fn resolve_used_width_inputs_with_auto_width(
     let preferred = resolved.size.width.or(auto_width).or_else(|| {
         let measured = tree.measure_child_size_with_metadata(
             node_id,
-            ChildLayoutInput::new(
-                inputs.known_dimensions,
-                inputs.parent_size,
-                inputs.parent_writing_mode,
-                inputs.available_space,
-                SizingMode::ContentSize,
-                inputs.vertical_margins_are_collapsible,
-            )
-            .with_block_auto_behavior(inputs.block_auto_behavior),
+            ChildLayoutInput { sizing_mode: SizingMode::ContentSize, ..inputs.into() },
             RequestedAxis::Horizontal,
         );
         depends_on_block_constraints |= measured.depends_on_block_constraints;
@@ -104,6 +101,7 @@ pub(crate) fn resolve_used_width_inputs_with_auto_width(
 
     inputs.known_dimensions.width =
         resolve_used_axis(None, preferred, resolved.min_size.width, resolved.max_size.width, padding_border.width);
+    inputs.known_dimensions_are_definite.width = definite_width;
     ResolvedWidthInputs {
         inputs,
         depends_on_block_constraints,
@@ -152,6 +150,8 @@ pub fn resolve_ratio_block_inputs(
     let max_size = writing_mode.to_logical(constraints.max_size);
     let padding_border_size = writing_mode.to_logical(padding_border);
     let style_size = writing_mode.to_logical(constraints.size);
+    let definite_inline =
+        writing_mode.to_logical(inputs.resolve_definiteness(constraints.size.map(|size| size.is_some()))).inline_size;
     let Some(inline_size) = resolve_used_axis(
         known.inline_size,
         style_size.inline_size,
@@ -171,24 +171,26 @@ pub fn resolve_ratio_block_inputs(
     let measured = measure_content_based_block_size(
         tree,
         node_id,
-        ChildLayoutInput::new(
-            writing_mode.to_physical(LogicalSize { inline_size: Some(inline_size), block_size: None }),
-            inputs.parent_size,
-            inputs.parent_writing_mode,
-            writing_mode.to_physical(LogicalSize {
+        ChildLayoutInput {
+            known_dimensions: writing_mode
+                .to_physical(LogicalSize { inline_size: Some(inline_size), block_size: None }),
+            definite_dimensions: writing_mode
+                .to_physical(LogicalSize { inline_size: definite_inline.then_some(inline_size), block_size: None }),
+            available_space: writing_mode.to_physical(LogicalSize {
                 inline_size: AvailableSpace::Definite(inline_size),
                 block_size: AvailableSpace::MaxContent,
             }),
-            SizingMode::ContentSize,
-            inputs.vertical_margins_are_collapsible,
-        )
-        .with_block_auto_behavior(inputs.block_auto_behavior),
+            sizing_mode: SizingMode::ContentSize,
+            ..inputs.into()
+        },
         resolver,
     )
     .resolve_against(None, constraints.block_axis_constraints(writing_mode));
     let block_size =
         resolve_used_axis(None, measured.preferred, measured.min, measured.max, padding_border_size.block_size);
     inputs.known_dimensions = writing_mode.to_physical(LogicalSize { inline_size: Some(inline_size), block_size });
+    inputs.known_dimensions_are_definite =
+        writing_mode.to_physical(LogicalSize { inline_size: definite_inline, block_size: definite_inline });
     inputs
 }
 
