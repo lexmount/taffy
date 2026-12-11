@@ -4,8 +4,8 @@ use crate::compute::common::alignment::{
 };
 use crate::geometry::{Line, Point, Rect, Size};
 use crate::style::{
-    AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AvailableSpace, Contain,
-    JustifyContent, LengthPercentageAuto, Overflow, Position,
+    AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignSelf, AlignmentSafety, AvailableSpace,
+    Contain, JustifyContent, LengthPercentageAuto, Overflow, Position,
 };
 use crate::style::{CoreStyle, FlexDirection, FlexboxContainerStyle, FlexboxItemStyle};
 use crate::style_helpers::{TaffyMaxContent, TaffyMinContent};
@@ -3101,7 +3101,8 @@ fn collect_oof_candidates(
             continue;
         }
 
-        let align_self = resolve_normal_alignment(child_style.align_self().unwrap_or(constants.align_items))
+        let authored_align_self = child_style.align_self();
+        let mut align_self = resolve_normal_alignment(authored_align_self.unwrap_or(constants.align_items))
             .resolve_self_relative_in_writing_mode(
                 tree.get_writing_mode(child),
                 child_style.direction(),
@@ -3109,6 +3110,7 @@ fn collect_oof_candidates(
                 tree.get_core_container_style(node).direction(),
                 if constants.is_column { AbsoluteAxis::Horizontal } else { AbsoluteAxis::Vertical },
             );
+        align_self.safety = authored_align_self.map_or(AlignmentSafety::Default, |align| align.safety);
         drop(child_style);
 
         // Main-axis static position (justify-content).
