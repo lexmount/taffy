@@ -112,6 +112,32 @@ fn root_style(width: f32) -> Style {
     Style { display: Display::Block, size: Size { width: length(width), height: auto() }, ..Default::default() }
 }
 
+#[test]
+fn descendant_float_does_not_force_clearance_on_its_parent() {
+    for (float_height, expected_y) in [(20.0, 68.0), (80.0, 80.0)] {
+        let mut taffy = new_test_tree();
+        let earlier = taffy.new_leaf(float_block(20.0, float_height, Float::Left)).unwrap();
+        let spacer = taffy.new_leaf(float_block(200.0, 60.0, Float::None)).unwrap();
+        let inner = taffy.new_leaf(float_block(100.0, 20.0, Float::Left)).unwrap();
+        let cleared = taffy
+            .new_with_children(
+                Style {
+                    clear: Clear::Both,
+                    margin: Rect { top: length(8.0), ..Rect::zero() },
+                    ..float_block(200.0, 40.0, Float::None)
+                },
+                &[inner],
+            )
+            .unwrap();
+        let root = taffy.new_with_children(root_style(200.0), &[earlier, spacer, cleared]).unwrap();
+
+        taffy.compute_layout(root, Size::MAX_CONTENT).unwrap();
+
+        assert_eq!(taffy.layout(cleared).unwrap().location.y, expected_y);
+        assert_eq!(taffy.layout(inner).unwrap().location.y, 0.0);
+    }
+}
+
 /// Regression test for <https://wpt.live/css/CSS2/floats/floats-rule3-outside-left-001.xht>
 ///
 /// CSS2 float rule 7: a float that is wider than its containing block and has no other
