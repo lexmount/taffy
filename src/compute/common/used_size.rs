@@ -194,6 +194,7 @@ pub fn resolve_ratio_block_inputs(
     inputs
 }
 
+/// Resolve the style's border-box size constraints and combined padding and border widths.
 fn resolve_authored_size_constraints(
     tree: &impl LayoutPartialTree,
     node_id: crate::NodeId,
