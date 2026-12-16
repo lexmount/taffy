@@ -90,17 +90,18 @@ pub struct PlacedFloatedBox {
     pub y: f32,
 }
 
+/// Float edges are measured from the formatting context. An overflowing containing
+/// block can put an edge at zero or beyond it, so an empty side must leave every
+/// finite inset unchanged when combining constraints with `max`.
+const NO_FLOAT: f32 = f32::NEG_INFINITY;
+
 /// A non-overlapping horizontal segment of the Block Formatting Context container
 #[derive(Debug, Clone)]
 struct Segment {
     /// The vertical start and end points of the segment
     y: Range<f32>,
-    /// Left inset in slot 0. Right inset in slot 1.
+    /// Left and right float edges, with `NO_FLOAT` on unoccupied sides.
     insets: [f32; 2],
-    /// Whether a float actually occupies the left (slot 0) / right (slot 1) inset.
-    /// The insets of a segment created for a float are seeded with the float's containing
-    /// block insets on both sides, so a non-zero inset alone does not imply a float.
-    has_float: [bool; 2],
 }
 
 impl Segment {
@@ -142,9 +143,9 @@ fn float_fits_horizontally(
     let trail = 1 - lead;
     let x_inset = float_insets[lead].max(cb_insets[lead]);
     let fits_opposite_floats =
-        float_insets[trail] == 0.0 || x_inset + width <= bfc_width - float_insets[trail] + FIT_TOLERANCE;
+        float_insets[trail] == NO_FLOAT || x_inset + width <= bfc_width - float_insets[trail] + FIT_TOLERANCE;
     let fits_containing_block =
-        float_insets[lead] == 0.0 || x_inset + width <= bfc_width - cb_insets[trail] + FIT_TOLERANCE;
+        float_insets[lead] == NO_FLOAT || x_inset + width <= bfc_width - cb_insets[trail] + FIT_TOLERANCE;
     fits_opposite_floats && fits_containing_block
 }
 
@@ -167,7 +168,7 @@ struct FloatFitter {
 impl FloatFitter {
     /// Create a new `FloatFitter`
     fn new(bfc_width: f32, slot_height: f32, cb_insets: [f32; 2]) -> Self {
-        Self { bfc_width, slot_height: slot_height as f64, float_insets: [0.0, 0.0], cb_insets }
+        Self { bfc_width, slot_height: slot_height as f64, float_insets: [NO_FLOAT; 2], cb_insets }
     }
 
     // Horizontal fitting
@@ -288,8 +289,7 @@ impl FloatContext {
     /// vertical start and end at exact segment boundaries
     fn subdivide_segment(&mut self, idx: usize, divide_at_y: f32) {
         let old_segment = &mut self.segments[idx];
-        let new_segment =
-            Segment { insets: old_segment.insets, has_float: old_segment.has_float, y: divide_at_y..old_segment.y.end };
+        let new_segment = Segment { insets: old_segment.insets, y: divide_at_y..old_segment.y.end };
         if !old_segment.y.contains(&divide_at_y) || old_segment.y.start == divide_at_y {
             debug_log!("old_segment", dbg:&mut *old_segment);
             debug_log!("divide_at_y", dbg:divide_at_y);
@@ -493,16 +493,14 @@ impl FloatContext {
             // margin.
             let last_y_end = self.segments.last().map(|seg| seg.y.end).unwrap_or(f32::NEG_INFINITY);
             if start_y > last_y_end {
-                self.segments.push(Segment { y: last_y_end..start_y, insets: [0.0, 0.0], has_float: [false; 2] });
+                self.segments.push(Segment { y: last_y_end..start_y, insets: [NO_FLOAT; 2] });
             }
 
             let start_y = last_y_end.max(start_y);
 
-            let mut insets = containing_block_insets;
-            insets[slot] += floated_box.width;
-            let mut has_float = [false; 2];
-            has_float[slot] = true;
-            self.segments.push(Segment { y: start_y..(start_y + floated_box.height), insets, has_float });
+            let mut insets = [NO_FLOAT; 2];
+            insets[slot] = containing_block_insets[slot] + floated_box.width;
+            self.segments.push(Segment { y: start_y..(start_y + floated_box.height), insets });
 
             // Update last_placed_float
             let start_idx = self.segments.len() - 1;
@@ -539,8 +537,7 @@ impl FloatContext {
                 let last_y_end = self.segments[self.segments.len() - 1].y.end;
                 let end_y = start_y + floated_box.height;
                 if end_y > last_y_end {
-                    let insets = containing_block_insets;
-                    self.segments.push(Segment { y: last_y_end..end_y, insets, has_float: [false; 2] });
+                    self.segments.push(Segment { y: last_y_end..end_y, insets: [NO_FLOAT; 2] });
                 }
                 self.segments.len() - 1
             }
@@ -571,7 +568,6 @@ impl FloatContext {
         let placed_inset_plus_width = placed_inset + floated_box.width;
         for segment in &mut self.segments[start_idx..=end_idx] {
             segment.insets[slot] = placed_inset_plus_width;
-            segment.has_float[slot] = true;
         }
 
         // Update last_placed_float
@@ -725,24 +721,14 @@ impl FloatContext {
                     Direction::Rtl => 1,
                 };
                 let trail = 1 - lead;
-                let has_lead_float = segment.has_float[lead];
-                let has_trail_float = segment.has_float[trail];
-                let mut fit_insets = [0.0; 2];
-                let mut stretch_insets = [0.0; 2];
-                fit_insets[lead] =
-                    if has_lead_float { segment.insets[lead].max(margin_insets[lead]) } else { margin_insets[lead] };
-                stretch_insets[lead] = fit_insets[lead];
-                fit_insets[trail] = if has_trail_float {
+                let stretch_insets = [segment.insets[0].max(margin_insets[0]), segment.insets[1].max(margin_insets[1])];
+                let mut fit_insets = stretch_insets;
+                fit_insets[trail] = if segment.insets[trail] != NO_FLOAT {
                     segment.insets[trail].max(containing_block_insets[trail])
                 } else {
                     // A positive trailing margin may overflow the containing block edge (it does
                     // not affect fit), but a negative one widens the space for the border box
                     margin_insets[trail].min(containing_block_insets[trail])
-                };
-                stretch_insets[trail] = if has_trail_float {
-                    segment.insets[trail].max(margin_insets[trail])
-                } else {
-                    margin_insets[trail]
                 };
                 BfcSlot {
                     segment_id: Some(start_idx),
