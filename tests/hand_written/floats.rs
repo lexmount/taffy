@@ -113,6 +113,45 @@ fn root_style(width: f32) -> Style {
 }
 
 #[test]
+fn floats_use_the_edges_of_a_container_wider_than_the_formatting_context() {
+    for (offset, start, end, first_x, second_x) in
+        [(0.0, Float::Left, Float::Right, 0.0, 180.0), (-200.0, Float::Right, Float::Left, 180.0, 0.0)]
+    {
+        let mut taffy = new_test_tree();
+        let first = taffy.new_leaf(float_block(120.0, 30.0, start)).unwrap();
+        let second = taffy.new_leaf(float_block(120.0, 50.0, end)).unwrap();
+        let third = taffy.new_leaf(float_block(60.0, 40.0, end)).unwrap();
+        let wide = taffy
+            .new_with_children(
+                Style { margin: Rect { left: length(offset), ..Rect::zero() }, ..root_style(300.0) },
+                &[first, second, third],
+            )
+            .unwrap();
+        let root = taffy.new_with_children(root_style(100.0), &[wide]).unwrap();
+
+        taffy.compute_layout(root, Size::MAX_CONTENT).unwrap();
+
+        assert_eq!(taffy.layout(first).unwrap().location, Point { x: first_x, y: 0.0 });
+        assert_eq!(taffy.layout(second).unwrap().location, Point { x: second_x, y: 0.0 });
+        assert_eq!(taffy.layout(third).unwrap().location, Point { x: 120.0, y: 0.0 });
+    }
+}
+
+#[test]
+fn float_edge_at_the_formatting_context_boundary_still_blocks_overlap() {
+    let mut taffy = new_test_tree();
+    let right = taffy.new_leaf(float_block(200.0, 30.0, Float::Right)).unwrap();
+    let left = taffy.new_leaf(float_block(101.0, 20.0, Float::Left)).unwrap();
+    let wide = taffy.new_with_children(root_style(300.0), &[right, left]).unwrap();
+    let root = taffy.new_with_children(root_style(100.0), &[wide]).unwrap();
+
+    taffy.compute_layout(root, Size::MAX_CONTENT).unwrap();
+
+    assert_eq!(taffy.layout(right).unwrap().location, Point { x: 100.0, y: 0.0 });
+    assert_eq!(taffy.layout(left).unwrap().location, Point { x: 0.0, y: 30.0 });
+}
+
+#[test]
 fn descendant_float_does_not_force_clearance_on_its_parent() {
     for (float_height, expected_y) in [(20.0, 68.0), (80.0, 80.0)] {
         let mut taffy = new_test_tree();
