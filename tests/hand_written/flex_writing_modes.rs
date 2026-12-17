@@ -1,5 +1,5 @@
 use taffy::prelude::*;
-use taffy::{Direction, Point, WritingMode};
+use taffy::{Direction, Overflow, Point, WritingMode};
 
 fn new_leaf(tree: &mut TaffyTree<()>, style: Style, writing_mode: WritingMode) -> NodeId {
     let node = tree.new_leaf(style).unwrap();
@@ -340,4 +340,44 @@ fn absolute_start_remains_logical_when_wrap_reverse_moves_flex_start() {
 
     assert_eq!(tree.layout(start).unwrap().location.y, 8.0);
     assert_eq!(tree.layout(flex_start).unwrap().location.y, 0.0);
+}
+
+#[test]
+fn scroll_container_contributes_its_content_to_intrinsic_flex_rows() {
+    for mode in [WritingMode::HorizontalTb, WritingMode::VerticalRl] {
+        for basis in [0.0, 20.0, 130.0] {
+            for direction in [FlexDirection::Row, FlexDirection::Column] {
+                let mut tree = TaffyTree::<()>::new();
+                let content =
+                    new_leaf(&mut tree, Style { size: Size::from_lengths(83.0, 83.0), ..Default::default() }, mode);
+                let item = new_container(
+                    &mut tree,
+                    Style {
+                        overflow: Point { x: Overflow::Hidden, y: Overflow::Hidden },
+                        flex_basis: length(basis),
+                        flex_grow: 1.0,
+                        ..Default::default()
+                    },
+                    &[content],
+                    mode,
+                );
+                let root = new_container(
+                    &mut tree,
+                    Style { display: Display::Flex, flex_direction: direction, ..Default::default() },
+                    &[item],
+                    mode,
+                );
+
+                for available in [Size::MIN_CONTENT, Size::MAX_CONTENT] {
+                    tree.compute_layout(root, available).unwrap();
+                    let size = mode.to_logical(tree.layout(root).unwrap().size);
+                    if direction == FlexDirection::Row {
+                        assert_eq!(size.inline_size, 83.0, "{mode:?} {basis} {available:?}");
+                    } else {
+                        assert_eq!(size.block_size, basis, "{mode:?} {basis} {available:?}");
+                    }
+                }
+            }
+        }
+    }
 }

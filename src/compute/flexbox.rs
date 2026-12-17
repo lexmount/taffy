@@ -1688,6 +1688,7 @@ fn determine_container_main_size(
                 // loop over the flex lines as:
                 //   "The flex container’s max-content size is the largest sum of the afore-calculated sizes of all items within a single line."
                 let mut main_size = 0.0;
+                let main_axis_is_inline = constants.flow.main_axis_is_inline;
 
                 for line in lines.iter_mut() {
                     for item in line.items.iter_mut() {
@@ -1706,7 +1707,7 @@ fn determine_container_main_size(
                         // Issue: https://github.com/w3c/csswg-drafts/issues/1435
                         // Gentest: padding_border_overrides_size_flex_basis_0.html
                         // Gentest: blockflex_min_content_ignores_own_height_as_percentage_basis.html
-                        let clamping_basis = if constants.is_row {
+                        let clamping_basis = if main_axis_is_inline {
                             Some(item.flex_basis).maybe_max(style_preferred)
                         } else {
                             Some(item.flex_basis)
@@ -1728,9 +1729,10 @@ fn determine_container_main_size(
                             (min, Some(pref), max) if max <= min || max <= pref => pref.min(max).max(min) + margin_sum,
                             (min, _, max) if max <= min => min + margin_sum,
 
-                            // Else compute the min- or -max content size and apply the full formula for computing the
-                            // min- or max- content contribution
-                            _ if item.is_scroll_container() => item.flex_basis + margin_sum,
+                            // A scroll container in a column can size its viewport from its basis.
+                            // In a row, scrollable overflow zeroes the automatic minimum but the
+                            // item's content still contributes to the row's intrinsic inline size.
+                            _ if !main_axis_is_inline && item.is_scroll_container() => item.flex_basis + margin_sum,
 
                             // If the item has a definite preferred main size then that is its content
                             // contribution (an inherent-size measure of the item would return it), floored
@@ -1740,7 +1742,7 @@ fn determine_container_main_size(
                                 let item_pb_main = item.padding.main_axis_sum(constants.dir)
                                     + item.border.main_axis_sum(constants.dir);
                                 let inner_main_size = pref.max(item_pb_main);
-                                if constants.is_row {
+                                if main_axis_is_inline {
                                     (inner_main_size + margin_sum).maybe_clamp(style_min, style_max)
                                 } else {
                                     (inner_main_size.max(item.flex_basis) + margin_sum)
@@ -1831,7 +1833,7 @@ fn determine_container_main_size(
                                 //
                                 // Ultimately, this was not found by reading the spec, but by trial and error fixing tests to align with Webkit/Firefox output.
                                 // (see the `flex_basis_unconstraint_row` and `flex_basis_uncontraint_column` generated tests which demonstrate this)
-                                if constants.is_row {
+                                if main_axis_is_inline {
                                     (inner_main_size + margin_sum).maybe_clamp(style_min, style_max)
                                 } else {
                                     (inner_main_size.max(item.flex_basis) + margin_sum)
