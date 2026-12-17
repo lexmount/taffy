@@ -486,14 +486,34 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
 
     // 1. Generate anonymous flex items as described in §4 Flex Items.
     debug_log!("generate_anonymous_flex_items");
-    let mut flex_items = generate_anonymous_flex_items(tree, node, &constants);
+    let mut single_item;
+    let mut multiple_items;
+    let flex_items: &mut [FlexItem] = {
+        let child_count = tree.child_count(node);
+        let mut items = generate_anonymous_flex_items(tree, node, &constants);
+        if child_count == 1 {
+            // The only child may be hidden or out of flow.
+            single_item = items.next();
+            single_item.as_mut().map_or(&mut [], core::slice::from_mut)
+        } else {
+            // Allocate once on the first in-flow item, using the child count as an upper bound.
+            multiple_items = Vec::new();
+            items.for_each(|item| {
+                if multiple_items.capacity() == 0 {
+                    multiple_items = new_vec_with_capacity(child_count);
+                }
+                multiple_items.push(item);
+            });
+            &mut multiple_items
+        }
+    };
 
     // 9.2. Line Length Determination
 
     // 2. Determine the available main and cross space for the flex items
     debug_log!("determine_available_space");
     let available_space = determine_available_space(known_dimensions, available_space, &constants);
-    for item in &mut flex_items {
+    for item in flex_items.iter_mut() {
         let style = tree.get_flexbox_child_style(item.node);
         let intrinsic_bounds = style.min_size().width.is_intrinsic()
             || style.max_size().width.is_intrinsic()
@@ -520,7 +540,7 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
 
     // 3. Determine the flex base size and hypothetical main size of each item.
     debug_log!("determine_flex_base_size");
-    determine_flex_base_size(tree, &constants, available_space, &mut flex_items);
+    determine_flex_base_size(tree, &constants, available_space, flex_items);
 
     #[cfg(feature = "debug")]
     for item in flex_items.iter() {
@@ -542,10 +562,10 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
     let mut single_line;
     let mut wrapped_lines;
     let flex_lines: &mut [FlexLine<'_>] = if constants.is_wrap {
-        wrapped_lines = collect_wrapped_flex_lines(&constants, available_space, &mut flex_items);
+        wrapped_lines = collect_wrapped_flex_lines(&constants, available_space, flex_items);
         &mut wrapped_lines
     } else {
-        single_line = [FlexLine { items: &mut flex_items, cross_size: 0.0, offset_cross: 0.0 }];
+        single_line = [FlexLine { items: flex_items, cross_size: 0.0, offset_cross: 0.0 }];
         &mut single_line
     };
 
@@ -894,11 +914,11 @@ fn resolve_relative_inset(inset: Rect<Option<f32>>, constants: &AlgoConstants) -
 ///
 /// - [**Generate anonymous flex items**](https://www.w3.org/TR/css-flexbox-1/#algo-anon-box) as described in [§4 Flex Items](https://www.w3.org/TR/css-flexbox-1/#flex-items).
 #[inline]
-fn generate_anonymous_flex_items(
-    tree: &impl LayoutFlexboxContainer,
+fn generate_anonymous_flex_items<'a>(
+    tree: &'a impl LayoutFlexboxContainer,
     node: NodeId,
-    constants: &AlgoConstants,
-) -> Vec<FlexItem> {
+    constants: &'a AlgoConstants,
+) -> impl Iterator<Item = FlexItem> + 'a {
     // Percentage sizes of items resolve against the container's inner size, but only if that size
     // is definite. A known main size which is derived from the container's own content is treated
     // as indefinite here.
@@ -908,15 +928,12 @@ fn generate_anonymous_flex_items(
         constants.node_inner_size.with_main(constants.dir, None)
     };
 
-    // Allocate once, for the child count, when the first item is generated (some children may not generate one)
-    let child_count = tree.child_count(node);
-    let mut flex_items = Vec::new();
     tree.child_ids(node)
         .enumerate()
-        .map(|(index, child)| (index, child, tree.get_flexbox_child_style(child)))
+        .map(move |(index, child)| (index, child, tree.get_flexbox_child_style(child)))
         .filter(|(_, _, style)| !style.position().is_out_of_flow())
         .filter(|(_, _, style)| style.box_generation_mode() != BoxGenerationMode::None)
-        .map(|(index, child, child_style)| {
+        .map(move |(index, child, child_style)| {
             let aspect_ratio = tree.get_resolved_aspect_ratio(child);
             let padding = child_style.padding().resolve_or_zero(
                 constants.writing_mode.to_logical(constants.node_inner_size).inline_size,
@@ -1006,13 +1023,6 @@ fn generate_anonymous_flex_items(
                 oof_candidates: OofCandidates::NONE,
             }
         })
-        .for_each(|item| {
-            if flex_items.capacity() == 0 {
-                flex_items = new_vec_with_capacity(child_count);
-            }
-            flex_items.push(item);
-        });
-    flex_items
 }
 
 /// Determine the available main and cross space for the flex items.
@@ -1408,7 +1418,7 @@ fn determine_flex_base_size(
 fn collect_wrapped_flex_lines<'a>(
     constants: &AlgoConstants,
     available_space: Size<AvailableSpace>,
-    flex_items: &'a mut Vec<FlexItem>,
+    flex_items: &'a mut [FlexItem],
 ) -> Vec<FlexLine<'a>> {
     #[cfg(feature = "flexbox_balance")]
     if constants.is_balance {
@@ -1420,7 +1430,7 @@ fn collect_wrapped_flex_lines<'a>(
     // single flex line, matching how the container was sized under a min/max-content constraint.
     if !constants.known_main_size_is_definite {
         let mut lines = new_vec_with_capacity(1);
-        lines.push(FlexLine { items: flex_items.as_mut_slice(), cross_size: 0.0, offset_cross: 0.0 });
+        lines.push(FlexLine { items: flex_items, cross_size: 0.0, offset_cross: 0.0 });
         lines
     } else {
         let main_axis_available_space = match constants.max_size.main(constants.dir) {
@@ -1448,7 +1458,7 @@ fn collect_wrapped_flex_lines<'a>(
             // (at least for now - future extensions to the CSS spec may add provisions for forced wrap points)
             AvailableSpace::MaxContent => {
                 let mut lines = new_vec_with_capacity(1);
-                lines.push(FlexLine { items: flex_items.as_mut_slice(), cross_size: 0.0, offset_cross: 0.0 });
+                lines.push(FlexLine { items: flex_items, cross_size: 0.0, offset_cross: 0.0 });
                 lines
             }
             // If flex-wrap is Wrap and we're sizing under a min-content constraint, then we take every possible wrapping opportunity
